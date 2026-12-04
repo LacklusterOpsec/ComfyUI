@@ -22,6 +22,26 @@ BLOCK_SIZE = 64
 PRODUCER_CHUNK = 4096
 VSA_CUBE = (4, 4, 4)
 VSA_PLAN_CACHE = 4
+AUDIO_LATENTS_PER_SECOND = 40.0   # MiniMax-H3 audio VAE: one latent frame per 1/40 s
+VIDEO_FRAMES_PER_SECOND = 24.0    # H3 video timeline (FRAME_RESCALE = 40 / 24)
+FRAMES_PER_LATENT = 4             # after the first latent token: 1 + 4 * (latent_t - 1) pixel frames
+
+# spark-attn keep-percent tiers as (percent at short_clip_seconds, percent at long_clip_seconds).
+# "balanced" is the curve Spark's authors measured (equal dB at 5s/20% and 14.4s/10%);
+# the others scale that curve's block budget by 1.5x and 0.625x.
+SPARK_PRESETS = {
+    "balanced": (20.0, 10.0),
+    "quality": (30.0, 15.0),
+    "fast": (12.5, 6.25),
+}
+SPARK_PRESET_ORDER = ["balanced", "quality", "fast", "custom"]
+
+
+def spark_keep_percents(preset, keep_percent, keep_percent_short):
+    """(percent_short, percent_long) for a spark-attn preset; "custom" keeps the inputs."""
+    if preset in SPARK_PRESETS:
+        return SPARK_PRESETS[preset]
+    return keep_percent_short, keep_percent
 
 
 def parse_block_list(text):
@@ -36,14 +56,59 @@ def parse_block_list(text):
     return blocks
 
 
+def clip_seconds(transformer_options):
+    """MiniMax-H3 clip length in seconds from the packed layout, or None when the
+    model exposes no layout. Audio rows are an exact clock (1/40 s per latent
+    frame) and the video timeline is 1 + 4 pixel frames per latent token at 24
+    fps, so the ramp does not depend on resolution."""
+    layout = transformer_options.get("minimax_h3_layout")
+    if layout is None:
+        return None
+    _, latent_t, _, _, audio_t = layout.signature
+    if audio_t:
+        return audio_t / AUDIO_LATENTS_PER_SECOND
+    return (1 + FRAMES_PER_LATENT * (latent_t - 1)) / VIDEO_FRAMES_PER_SECOND
+
+
+def kept_blocks(ratio, blocks):
+    """Key blocks one query block keeps under top-k, mirroring comfy_kitchen's
+    ``_topk_count`` (round, clamped to [1, blocks - 1]); for the verbose log only."""
+    return max(0, min(blocks - 1, max(1, round(ratio * blocks))))
+
+
+def ramp_percent(short_ratio, long_ratio, short_seconds, long_seconds, seconds):
+    """Keep fraction at a clip length: ``short_ratio`` at ``short_seconds`` and
+    below, ``long_ratio`` at ``long_seconds`` and above, linear between."""
+    if seconds <= short_seconds:
+        return short_ratio
+    if seconds >= long_seconds:
+        return long_ratio
+    f = (seconds - short_seconds) / (long_seconds - short_seconds)
+    return short_ratio + (long_ratio - short_ratio) * f
+
+
+def ramp_summary(short_ratio, long_ratio, short_seconds, long_seconds):
+    """One log line with the percentages the ramp will use (logged at patch time,
+    before any sampling run, so the schedule is visible without verbose calls)."""
+    mid = (short_seconds + long_seconds) / 2
+    lo, md, hi = (100 * ramp_percent(short_ratio, long_ratio, short_seconds, long_seconds, s)
+                  for s in (short_seconds, mid, long_seconds))
+    return (f"spark-attn keeps {lo:.1f}% up to {short_seconds:g}s, {md:.1f}% at {mid:g}s, "
+            f"{hi:.1f}% from {long_seconds:g}s on (MiniMax-H3 clip length; other models keep {hi:.1f}%)")
+
+
 class SparseAttnPatch:
     """Options plus runtime state for one patched model; an ON_CLEANUP callback
     resets the state when the sampling run ends."""
 
     def __init__(self, tau, topk_ratio, vsa, spark_attn, sigma_start, sigma_end, min_tokens,
-                 dense_blocks, sink_conditioning, extra_tokens, verbose):
+                 dense_blocks, sink_conditioning, extra_tokens, verbose,
+                 keep_ratio_short=None, short_seconds=5.0, long_seconds=14.4):
         self.tau = tau
         self.topk_ratio = topk_ratio
+        self.keep_ratio_short = keep_ratio_short   # spark-attn only: percent kept at short_seconds
+        self.short_seconds = short_seconds
+        self.long_seconds = long_seconds
         self.extra_tokens = extra_tokens
         self.vsa = vsa
         self.spark_attn = spark_attn
@@ -67,7 +132,32 @@ class SparseAttnPatch:
             self._logged.add(key)
             logging.info(f"BlockSparseAttention: {message}")
 
-    def sol_attn_chunked(self, key, chunks, n, heads, freqs, qk_norm_weights, **kwargs):
+    def keep_ratio(self, transformer_options, tokens=None, sink=None):
+        """topk_ratio for this call. spark-attn ramps its keep percent from
+        ``keep_ratio_short`` at ``short_seconds`` down to ``topk_ratio`` (the
+        long-clip value) at ``long_seconds``, flat outside that window. Models
+        without an H3 layout keep the fixed percentage. ``tokens`` and ``sink``
+        only enrich the verbose log with the block budget."""
+        if not self.spark_attn or self.keep_ratio_short is None or self.long_seconds <= self.short_seconds:
+            return self.topk_ratio
+        seconds = clip_seconds(transformer_options)
+        if seconds is None:
+            return self.topk_ratio
+        ratio = ramp_percent(self.keep_ratio_short, self.topk_ratio, self.short_seconds,
+                             self.long_seconds, seconds)
+        detail = f"{100 * ratio:.1f}% of key blocks exactly"
+        if tokens:
+            blocks = (tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
+            sinks = 0 if sink is None else max(0, min(blocks, sink[1]) - sink[0])
+            budget = max(1, blocks - sinks)
+            kept = kept_blocks(ratio, budget)
+            detail += (f" ({kept} of {budget} blocks"
+                       + (f" + {sinks} sink blocks" if sinks else "")
+                       + f", ~{kept * BLOCK_SIZE / 1000:.1f}k of {tokens / 1000:.1f}k tokens)")
+        self.log_once(("keep", round(seconds, 1)), f"{seconds:.1f}s clip: keep {detail}")
+        return ratio
+
+    def sol_attn_chunked(self, key, chunks, n, heads, freqs, qk_norm_weights, topk_ratio=None, **kwargs):
         """ck.sol_attn_chunked with this key's K means and V scales of the previous step; the first call measures them."""
         pooled = self.pooled.get(key)
         first = pooled is None
@@ -81,7 +171,8 @@ class SparseAttnPatch:
             chunks, n, heads, freqs, qk_norm_weights,
             kmean=None if first else pooled[0],
             vscale=None if first else pooled[1],
-            tau=self.tau, topk_ratio=self.topk_ratio, token_aug=self.extra_tokens, **kwargs)
+            tau=self.tau, topk_ratio=self.topk_ratio if topk_ratio is None else topk_ratio,
+            token_aug=self.extra_tokens, **kwargs)
         pooled[0].copy_(kmean)
         pooled[1].copy_(vscale)
         self.pooled[key] = pooled
@@ -229,7 +320,8 @@ def make_attention_override(patch: SparseAttnPatch, previous):
         if q.dtype == torch.float32:   # the kernel quantizes to int8 anyway; bf16 keeps the fp32 range
             qs, ks, vs = (t.to(torch.bfloat16) for t in (qs, ks, vs))
         out = ck.sol_attn(qs, ks, vs, tau=patch.tau, scale=kwargs.get("scale"),
-                          sink_blocks=list(sink), sink_q=list(sink_q), topk_ratio=patch.topk_ratio,
+                          sink_blocks=list(sink), sink_q=list(sink_q),
+                          topk_ratio=patch.keep_ratio(transformer_options, tokens, sink),
                           token_aug=patch.extra_tokens, **extra).to(q.dtype)
         mode = f", key-grouped from row {extra['key_order_from']}" if extra else ""
         patch.log_once(("sparse", tuple(qs.shape)), f"sparse {tuple(qs.shape)}, sinks {sink}/{sink_q}{mode}")
@@ -310,7 +402,8 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
             yield attn.qkv_proj(xc)
 
     out = patch.sol_attn_chunked(key, chunks, n, heads, freqs, (qw, kw), sink_blocks=list(sink), sink_q=list(sink_q),
-                                 rope_eps=attn.q_norm.eps, **extra)
+                                 rope_eps=attn.q_norm.eps, topk_ratio=patch.keep_ratio(transformer_options, n_tokens, sink),
+                                 **extra)
     mode = f"VSA tiles ({n} padded rows, {sink[1]} prefix tiles)" if plan is not None else f"sinks {sink}/{sink_q}"
     if patch.spark_attn:
         mode += f", key-grouped from row {extra['key_order_from']}"
@@ -348,7 +441,7 @@ def make_chunked_override(patch: SparseAttnPatch):
         key = (transformer_options.get("block_type"), transformer_options.get("block_index"), n, tuple(transformer_options.get("uuids", ())))
         extra = {"key_order_from": 0} if patch.spark_attn else {}   # no conditioning prefix to keep in place
         out = patch.sol_attn_chunked(key, lambda: qkv_chunks(PRODUCER_CHUNK), n, heads, pe, (q_scale, k_scale), rope_eps=eps,
-                                     rope_split_half=False, **extra)
+                                     rope_split_half=False, topk_ratio=patch.keep_ratio(transformer_options, n), **extra)
         patch.log_once(("producer", n), f"sparse producer path: {n} tokens" + (", key-grouped" if extra else ""))
         return out.view(1, n, heads * HEAD_DIM)
 
@@ -356,7 +449,8 @@ def make_chunked_override(patch: SparseAttnPatch):
 
 
 def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, start_percent, end_percent, min_tokens,
-                                 dense_blocks, sink_conditioning, extra_tokens, verbose):
+                                 dense_blocks, sink_conditioning, extra_tokens, verbose,
+                                 keep_ratio_short=None, short_seconds=5.0, long_seconds=14.4):
     model_sampling = model.get_model_object("model_sampling")
     if vsa and extra_tokens:
         # VSA weights were trained against their sparse pattern, don't pull the attention toward dense
@@ -368,7 +462,9 @@ def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, sta
                             sigma_start=float(model_sampling.percent_to_sigma(start_percent)),
                             sigma_end=float(model_sampling.percent_to_sigma(end_percent)),
                             min_tokens=min_tokens, dense_blocks=dense_blocks,
-                            sink_conditioning=sink_conditioning, extra_tokens=extra_tokens, verbose=verbose)
+                            sink_conditioning=sink_conditioning, extra_tokens=extra_tokens, verbose=verbose,
+                            keep_ratio_short=keep_ratio_short, short_seconds=short_seconds,
+                            long_seconds=long_seconds)
     m = model.clone()
     install_override(patch, m.model_options["transformer_options"])
     m.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_PREPARE_STATE, "block_sparse_attention",
@@ -406,10 +502,28 @@ class BlockSparseAttention(io.ComfyNode):
                 io.Model.Input("model", tooltip="The model to patch."),
                 io.DynamicCombo.Input("selection", display_name="method", options=[
                     io.DynamicCombo.Option("spark-attn", [
-                        io.Float.Input("keep_percent", default=10.0, min=0.5, max=95.0, step=0.5,
+                        io.Combo.Input("preset", options=SPARK_PRESET_ORDER, default="balanced",
+                                       tooltip="Keep-percent schedule. balanced: 20% at 5s down to 10% at 14.4s, the "
+                                               "curve Spark's authors measured (equal fidelity at 5s/20% and "
+                                               "14.4s/10%); quality: 1.5x those blocks, for six-step distilled "
+                                               "models like Pika H3 Flex or difficult shots; fast: 0.625x. The "
+                                               "percent fields below are used by custom."),
+                        io.Float.Input("keep_percent", default=10.0, min=0.5, max=95.0, step=0.5, advanced=True,
                                        tooltip="Percent of key blocks each query block keeps exactly; every other "
                                                "block reaches each query row as one weighted summary key. "
-                                               "Higher is closer to dense."),
+                                               "Higher is closer to dense. Custom only: the value at "
+                                               "long_clip_seconds and beyond."),
+                        io.Float.Input("keep_percent_short", default=20.0, min=0.5, max=95.0, step=0.5, advanced=True,
+                                       tooltip="Percent kept at short_clip_seconds and below; ramps linearly down to "
+                                               "keep_percent at long_clip_seconds. Equal to keep_percent disables "
+                                               "the ramp. Custom only."),
+                        io.Float.Input("short_clip_seconds", default=5.0, min=0.0, max=120.0, step=0.1, advanced=True,
+                                       tooltip="Clip length in seconds where keep_percent_short applies. MiniMax-H3 "
+                                               "only (audio rows give the exact length); other models use "
+                                               "keep_percent."),
+                        io.Float.Input("long_clip_seconds", default=14.4, min=0.0, max=120.0, step=0.1, advanced=True,
+                                       tooltip="Clip length in seconds where keep_percent applies; longer clips keep "
+                                               "the same percentage."),
                     ]),
                     io.DynamicCombo.Option("sol-attn", [
                         io.Float.Input("tau", default=1.3, min=0.0, max=4.0, step=0.05,
@@ -461,10 +575,20 @@ class BlockSparseAttention(io.ComfyNode):
     def execute(cls, model, selection, start_percent, end_percent, dense_blocks="", min_tokens=12288,
                 extra_tokens=0, sink_conditioning="exact_kv_and_rows", verbose=False) -> io.NodeOutput:
         mode = selection["selection"]
+        preset = selection.get("preset", "custom") if mode == "spark-attn" else "custom"
+        keep_percent = selection["keep_percent"]
+        keep_percent_short = selection.get("keep_percent_short", keep_percent)
+        if mode == "spark-attn":
+            keep_percent_short, keep_percent = spark_keep_percents(preset, keep_percent, keep_percent_short)
+        short_seconds = selection.get("short_clip_seconds", 5.0)
+        long_seconds = selection.get("long_clip_seconds", 14.4)
+        if mode == "spark-attn" and keep_percent_short != keep_percent and long_seconds > short_seconds:
+            logging.info("BlockSparseAttention: preset %s: %s", preset, ramp_summary(
+                keep_percent_short / 100.0, keep_percent / 100.0, short_seconds, long_seconds))
         patched_model = apply_block_sparse_attention(
             model,
             tau=selection.get("tau", 1.3),
-            topk_ratio=0.0 if mode == "sol-attn" else selection["keep_percent"] / 100.0,
+            topk_ratio=0.0 if mode == "sol-attn" else keep_percent / 100.0,
             vsa=mode == "vsa",
             spark_attn=mode == "spark-attn",
             start_percent=start_percent,
@@ -474,6 +598,9 @@ class BlockSparseAttention(io.ComfyNode):
             sink_conditioning=sink_conditioning,
             extra_tokens=extra_tokens,
             verbose=verbose,
+            keep_ratio_short=None if mode != "spark-attn" else keep_percent_short / 100.0,
+            short_seconds=short_seconds,
+            long_seconds=long_seconds,
         )
         return io.NodeOutput(patched_model)
 
