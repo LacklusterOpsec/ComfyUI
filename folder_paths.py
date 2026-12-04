@@ -349,8 +349,13 @@ def is_within_directory(directory: str, target: str) -> bool:
         # back to the as-supplied paths to allow those volume redirects. This
         # fallback is purely textual, so an embedded null byte is not caught
         # here but still fails at file access downstream.
-        return os.path.abspath(directory) == os.path.commonpath(
-            (os.path.abspath(directory), os.path.abspath(target)))
+        try:
+            return os.path.abspath(directory) == os.path.commonpath(
+                (os.path.abspath(directory), os.path.abspath(target)))
+        except ValueError:
+            # The as-supplied paths are on different drives too, so this is not
+            # a redirect inside the directory.
+            return False
 
 
 def get_annotated_filepath(name: str, default_dir: str | None=None) -> str:
